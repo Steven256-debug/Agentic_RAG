@@ -200,11 +200,22 @@ async def lifespan(app: FastAPI):
                     logger.warning(f"Keep-alive ping failed: {e}")
             await asyncio.sleep(interval)
 
-    asyncio.create_task(_warmup_background())
-    asyncio.create_task(_keep_alive())
+    # Keep strong references: the event loop only holds weak refs to tasks,
+    # so un-referenced tasks can be garbage-collected mid-run.
+    background_tasks = [
+        asyncio.create_task(_warmup_background()),
+        asyncio.create_task(_keep_alive()),
+    ]
     logger.info("ComplyGH HTTP server ready and listening on port.")
-    yield
-    logger.info("Shutting down ComplyGH API server.")
+    try:
+        yield
+    finally:
+        logger.info("Shutting down ComplyGH API server.")
+        for task in background_tasks:
+            task.cancel()
+        await asyncio.gather(*background_tasks, return_exceptions=True)
+        if pipeline._pg_pool is not None:
+            pipeline._pg_pool.closeall()
 
 
 app = FastAPI(

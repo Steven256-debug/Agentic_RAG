@@ -22,17 +22,20 @@ def extract_metadata_and_text(pdf_path):
     # This is a basic heuristic and might need tuning based on exact document formats.
     section_pattern = re.compile(r'^(Section|Article|Clause|\d+\.?\d*)\s+.*', re.IGNORECASE)
     
+    # Track the active section across pages: a section that starts on page N and
+    # continues on page N+1 should keep its title instead of becoming "Unknown".
+    current_section = None
+
     for page_num in range(len(doc)):
         page = doc[page_num]
-        
+
         # PyMuPDF's get_text("blocks") returns a list of blocks where each block is:
         # (x0, y0, x1, y1, "lines in block", block_no, block_type)
         blocks = page.get_text("blocks")
         
         # Sort blocks by y0 (vertical position) then x0 (horizontal position) for reading order
         blocks.sort(key=lambda b: (b[1], b[0]))
-        
-        current_section = None
+
         current_text = ""
         
         for b in blocks:

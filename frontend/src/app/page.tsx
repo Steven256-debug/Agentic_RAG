@@ -6,6 +6,11 @@ import ChatArea from "@/components/ChatArea";
 import { ChatSession, Message } from "@/lib/types";
 import { getApiUrl } from "@/lib/api";
 
+// Must not exceed the backend's ChatMessage.content max_length (api.py), otherwise
+// a single long answer makes every follow-up in that chat fail with HTTP 422.
+const MAX_HISTORY_CHARS = 6000;
+const HISTORY_TURNS = 6;
+
 export default function Home() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -15,6 +20,7 @@ export default function Home() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isDesktopRailOpen, setIsDesktopRailOpen] = useState(true);
   const [isTemporary, setIsTemporary] = useState(false);
+  const [lastOptions, setLastOptions] = useState({ corrective: false, routing: false });
 
   useEffect(() => {
     try {
@@ -40,11 +46,26 @@ export default function Home() {
     fetch(`${apiUrl}/ping`, { method: "GET" }).catch(() => { });
   }, []);
 
-  const saveSessions = (newSessions: ChatSession[]) => {
-    setSessions(newSessions);
-    const permanentSessions = newSessions.filter(s => !s.isTemporary);
-    localStorage.setItem("complygh_sessions", JSON.stringify(permanentSessions));
+  const persistSessions = (list: ChatSession[]) => {
+    try {
+      const permanentSessions = list.filter(s => !s.isTemporary);
+      localStorage.setItem("complygh_sessions", JSON.stringify(permanentSessions));
+    } catch (e) {
+      // Quota exceeded / storage blocked (private mode): keep working in memory.
+      console.error("Failed to persist sessions", e);
+    }
   };
+
+  // Always derive from the latest state. handleSendMessage awaits a network call,
+  // so a captured `sessions` snapshot would overwrite deletes/edits made meanwhile.
+  const updateSessions = (updater: (prev: ChatSession[]) => ChatSession[]) => {
+    setSessions((prev) => {
+      const next = updater(prev);
+      persistSessions(next);
+      return next;
+    });
+  };
+
 
   const handleNewChat = () => {
     setCurrentSessionId(null);
@@ -53,7 +74,7 @@ export default function Home() {
 
   const handleDeleteSession = (id: string) => {
     const newSessions = sessions.filter((s) => s.id !== id);
-    saveSessions(newSessions);
+    updateSessions((prev) => prev.filter((s) => s.id !== id));
     if (currentSessionId === id) {
       setCurrentSessionId(newSessions.length > 0 ? newSessions[0].id : null);
     }
@@ -62,19 +83,24 @@ export default function Home() {
   const currentSession = sessions.find((s) => s.id === currentSessionId);
   const currentMessages = currentSession ? currentSession.messages : [];
 
-  const handleSendMessage = async (content: string, corrective: boolean, routing: boolean) => {
+  const handleSendMessage = async (
+    content: string,
+    corrective: boolean,
+    routing: boolean,
+    isRetry = false,
+  ) => {
     setError(null);
     setIsWarmingUp(false);
+    setLastOptions({ corrective, routing });
 
-    // Create new message
     const userMsg: Message = { role: "user", content };
-    let sessionId = currentSessionId;
-    const newSessions = [...sessions];
-    let sessionIndex = newSessions.findIndex((s) => s.id === sessionId);
+    const existing = currentSessionId
+      ? sessions.find((s) => s.id === currentSessionId)
+      : undefined;
+    const sessionId: string = existing ? existing.id : crypto.randomUUID();
+    let priorMessages: Message[];
 
-    if (!sessionId || sessionIndex === -1) {
-      // New session
-      sessionId = crypto.randomUUID();
+    if (!existing) {
       const newSession: ChatSession = {
         id: sessionId,
         title: content.length > 30 ? content.slice(0, 30) + "…" : content,
@@ -82,28 +108,38 @@ export default function Home() {
         updatedAt: Date.now(),
         isTemporary,
       };
-      newSessions.unshift(newSession);
-      sessionIndex = 0;
+      priorMessages = [];
+      updateSessions((prev) => [newSession, ...prev]);
       setCurrentSessionId(sessionId);
     } else {
-      newSessions[sessionIndex].messages.push(userMsg);
-      newSessions[sessionIndex].updatedAt = Date.now();
+      const last = existing.messages[existing.messages.length - 1];
+      if (isRetry && last?.role === "user" && last.content === content) {
+        // Retrying a failed turn: the question is already in the thread, don't add it again.
+        priorMessages = existing.messages.slice(0, -1);
+      } else {
+        priorMessages = existing.messages;
+        updateSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? { ...s, messages: [...s.messages, userMsg], updatedAt: Date.now() }
+              : s,
+          ),
+        );
+      }
     }
 
-    saveSessions(newSessions);
     setIsLoading(true);
 
     const apiUrl = getApiUrl();
+    const history = priorMessages
+      .filter((m) => m.content && m.content.trim())
+      .slice(-HISTORY_TURNS)
+      .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_HISTORY_CHARS) }));
 
     const doFetch = async (timeoutMs: number): Promise<Response> => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const history = newSessions[sessionIndex].messages
-          .slice(0, -1)
-          .slice(-6)
-          .map(m => ({ role: m.role, content: m.content }));
-
         const response = await fetch(`${apiUrl}/ask`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -191,9 +227,14 @@ export default function Home() {
         reformulatedQuery: data.reformulated_query || undefined,
       };
 
-      newSessions[sessionIndex].messages.push(assistantMsg);
-      newSessions[sessionIndex].updatedAt = Date.now();
-      saveSessions([...newSessions]);
+      // Functional update: if the user deleted this chat while waiting, it stays deleted.
+      updateSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? { ...s, messages: [...s.messages, assistantMsg], updatedAt: Date.now() }
+            : s,
+        ),
+      );
 
     } catch (err: unknown) {
       const e = err as Error;
@@ -235,7 +276,12 @@ export default function Home() {
         onRetry={() => {
           const lastUserMessage = currentMessages.slice().reverse().find((m) => m.role === "user");
           if (lastUserMessage) {
-            handleSendMessage(lastUserMessage.content, true, true);
+            handleSendMessage(
+              lastUserMessage.content,
+              lastOptions.corrective,
+              lastOptions.routing,
+              true,
+            );
           }
         }}
         onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}

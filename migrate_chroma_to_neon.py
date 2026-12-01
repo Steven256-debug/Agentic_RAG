@@ -31,7 +31,12 @@ def determine_category_and_applicability(filename: str):
     category = "Banking & SDIs"
     tiers = ["COMMERCIAL_BANK", "SDI"]
 
-    if "CYBER" in fn or "SECURITY" in fn:
+    # AML must be checked before the generic "MONEY" rule, otherwise
+    # "ANTI-MONEY LAUNDERING ACT" is miscategorized as Payment Systems.
+    if "ANTI-MONEY" in fn or "AML" in fn:
+        category = "AML / CFT Compliance"
+        tiers = ["COMMERCIAL_BANK", "SDI", "EMI_MOBILE_MONEY", "FOREX_BUREAU", "PSP"]
+    elif "CYBER" in fn or "SECURITY" in fn:
         category = "Cybersecurity & Technology"
         tiers = ["COMMERCIAL_BANK", "SDI", "EMI_MOBILE_MONEY", "PSP"]
     elif "PAYMENT" in fn or "ELECTRONIC" in fn or "MONEY" in fn:
@@ -40,9 +45,6 @@ def determine_category_and_applicability(filename: str):
     elif "CREDIT" in fn:
         category = "Credit Reporting"
         tiers = ["COMMERCIAL_BANK", "SDI", "CREDIT_BUREAU"]
-    elif "ANTI-MONEY" in fn or "AML" in fn:
-        category = "AML / CFT Compliance"
-        tiers = ["COMMERCIAL_BANK", "SDI", "EMI_MOBILE_MONEY", "FOREX_BUREAU", "PSP"]
     elif "FOREIGN" in fn or "FOREX" in fn:
         category = "Foreign Exchange"
         tiers = ["COMMERCIAL_BANK", "FOREX_BUREAU"]
@@ -184,9 +186,6 @@ def run_migration():
     print("\n[5/5] Bulk inserting chunks and vector embeddings into Neon...")
     t0 = time.time()
     
-    # Clear existing chunks if re-running
-    cur.execute("TRUNCATE TABLE document_chunks CASCADE;")
-
     batch_size = 250
     insert_sql = """
     INSERT INTO document_chunks (
@@ -194,26 +193,30 @@ def run_migration():
     ) VALUES (%s, %s, %s, %s, %s, %s);
     """
 
-    for i in range(0, total_chunks, batch_size):
-        batch_vals = []
-        for j in range(i, min(i + batch_size, total_chunks)):
-            meta = metas[j] or {}
-            fname = meta.get("source_filename", "Unknown.pdf")
-            doc_id = doc_id_map.get(fname)
-            page_raw = meta.get("page_number", 1)
-            try:
-                page_num = int(page_raw)
-            except (ValueError, TypeError):
-                page_num = 1
-            section = meta.get("section_title") or "Unknown"
-            text = docs[j]
-            emb = np.array(embeddings[j], dtype=np.float32) if embeddings is not None and len(embeddings) > j else None
+    # Truncate + reload inside ONE transaction. With autocommit, a failure midway
+    # would leave the live production table empty or half-populated.
+    with conn.transaction():
+        cur.execute("TRUNCATE TABLE document_chunks CASCADE;")
+        for i in range(0, total_chunks, batch_size):
+            batch_vals = []
+            for j in range(i, min(i + batch_size, total_chunks)):
+                meta = metas[j] or {}
+                fname = meta.get("source_filename", "Unknown.pdf")
+                doc_id = doc_id_map.get(fname)
+                page_raw = meta.get("page_number", 1)
+                try:
+                    page_num = int(page_raw)
+                except (ValueError, TypeError):
+                    page_num = 1
+                section = (meta.get("section_title") or "Unknown")[:255]
+                text = docs[j]
+                emb = np.array(embeddings[j], dtype=np.float32) if embeddings is not None and len(embeddings) > j else None
 
-            batch_vals.append((doc_id, fname, page_num, section, text, emb))
+                batch_vals.append((doc_id, fname, page_num, section, text, emb))
 
-        cur.executemany(insert_sql, batch_vals)
-        sys.stdout.write(f"\rMigrated {min(i + batch_size, total_chunks)} / {total_chunks} chunks...")
-        sys.stdout.flush()
+            cur.executemany(insert_sql, batch_vals)
+            sys.stdout.write(f"\rMigrated {min(i + batch_size, total_chunks)} / {total_chunks} chunks...")
+            sys.stdout.flush()
 
     print(f"\nAll {total_chunks} chunks migrated in {time.time() - t0:.2f}s.")
 

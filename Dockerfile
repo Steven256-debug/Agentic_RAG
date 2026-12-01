@@ -43,4 +43,7 @@ ENV HOME=/home/user \
 
 EXPOSE 7860
 
-CMD ["sh", "-c", "uvicorn api:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]
+# --proxy-headers lets uvicorn read the real client IP from X-Forwarded-For set by the
+# platform's load balancer (Render / HF Spaces). Without it every request appears to come
+# from the proxy IP, so the slowapi per-IP rate limit is shared by ALL users.
+CMD ["sh", "-c", "uvicorn api:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1 --proxy-headers --forwarded-allow-ips='*'"]

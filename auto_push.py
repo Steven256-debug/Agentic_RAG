@@ -22,9 +22,10 @@ def load_env():
                 os.environ[k] = v
 
 def run_cmd(cmd):
+    """Runs a command given as an argument list (no shell, so no injection via arguments)."""
     result = subprocess.run(
         cmd,
-        shell=True,
+        shell=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -58,7 +59,9 @@ def generate_ai_commit_message(diff_text: str, api_key: str) -> str:
         if current_model.startswith("models/"):
             current_model = current_model.replace("models/", "")
             
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{current_model}:generateContent?key={api_key}"
+        # Send the key in a header rather than the query string so it is not
+        # captured in proxy logs or exception messages that include the URL.
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{current_model}:generateContent"
         payload = {
             "contents": [
                 {
@@ -75,7 +78,7 @@ def generate_ai_commit_message(diff_text: str, api_key: str) -> str:
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 method="POST"
             )
             
@@ -87,6 +90,8 @@ def generate_ai_commit_message(diff_text: str, api_key: str) -> str:
                     if parts and "text" in parts[0]:
                         text = parts[0]["text"].strip()
                         cleaned = text.replace('"', '').replace("'", "").replace('`', '').replace('\n', ' ').strip()
+                        if not cleaned:
+                            continue
                         if not cleaned.lower().startswith("i "):
                             cleaned = f"I {cleaned[0].lower()}{cleaned[1:]}"
                         return cleaned
@@ -97,10 +102,10 @@ def generate_ai_commit_message(diff_text: str, api_key: str) -> str:
 
 def main():
     print("Staging files...")
-    run_cmd("git add .")
-    
+    run_cmd(["git", "add", "."])
+
     # Get the diff of what is staged
-    stdout, stderr, code = run_cmd("git diff --cached")
+    stdout, stderr, code = run_cmd(["git", "diff", "--cached"])
     if not stdout:
         print("No changes to commit.")
         sys.exit(0)
@@ -122,10 +127,15 @@ def main():
             
     print(f"Generated commit message: '{commit_msg}'")
     print("Committing...")
-    run_cmd(f'git commit -m "{commit_msg}"')
-    
+    # Pass the (LLM-generated) message as a separate argv entry: it is never
+    # interpreted by a shell, so text like $(...) or & cannot execute commands.
+    _, stderr, code = run_cmd(["git", "commit", "-m", commit_msg])
+    if code != 0:
+        print(f"Error committing:\n{stderr}")
+        sys.exit(code)
+
     print("Pushing to GitHub...")
-    stdout, stderr, code = run_cmd("git push origin main")
+    stdout, stderr, code = run_cmd(["git", "push", "origin", "main"])
     if code != 0:
         print(f"Error pushing:\n{stderr}")
     else:

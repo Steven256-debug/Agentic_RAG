@@ -39,11 +39,15 @@ jobs:
 
     - name: Build Vector Database
       # This step rebuilds the ChromaDB vector store from the raw PDFs in the repo
+      # Run as modules: these files use package-relative imports (from .config ...),
+      # which fail with "attempted relative import" when executed as plain scripts.
       run: |
-        echo "Running chunking and ingestion..."
-        python src/ingest.py
+        echo "Running ingestion..."
+        python -m src.ingest
+        echo "Running chunking..."
+        python -m src.chunk
         echo "Running embedding and vector DB creation..."
-        python src/embed.py
+        python -m src.embed
         
     - name: Run RAG Evaluation Suite
       # Only runs if you have added your GEMINI_API_KEY to GitHub Secrets
@@ -52,7 +56,7 @@ jobs:
       run: |
         if [ -n "$GEMINI_API_KEY" ]; then
           echo "API key found. Running LLM evaluation suite..."
-          python src/evaluate.py
+          python -m src.evaluate
         else
           echo "Notice: GEMINI_API_KEY secret not found in GitHub. Skipping LLM evaluation."
           echo "Go to GitHub Repo -> Settings -> Secrets and variables -> Actions to add it."

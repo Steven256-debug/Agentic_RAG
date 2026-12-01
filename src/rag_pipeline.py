@@ -389,7 +389,12 @@ class RAGPipeline:
                         contents=prompt,
                         config=config
                     )
-                    return response.text.strip()
+                    # response.text is None when the candidate was blocked (safety,
+                    # recitation) or returned no text parts; treat as a model failure.
+                    text = response.text
+                    if not text or not text.strip():
+                        raise RuntimeError(f"Empty response from model {current_model}")
+                    return text.strip()
                 except Exception as e:
                     last_error = e
                     err_str = str(e)
@@ -476,7 +481,9 @@ class RAGPipeline:
         try:
             route_text = self.call_llm(routing_prompt, model=FAST_MODEL_NAME)
             logger.info(f"Query routing decision: '{route_text}'")
-            if "ALL" not in route_text.upper():
+            # Match "ALL" as a whole reply, not a substring (a filename such as
+            # "...Small-Loans..." or "INSTALLMENT" would otherwise disable routing).
+            if route_text.strip().strip(".").upper() != "ALL":
                 selected = [f for f in available_pdfs if f.lower() in route_text.lower()]
                 if selected:
                     if len(selected) == 1:
@@ -730,8 +737,11 @@ class RAGPipeline:
         if not self._bm25_index:
             return dense_docs[:top_k], dense_metas[:top_k], dense_dists[:top_k]
 
-        bm25_results = self._bm25_index.search(query, top_k=top_k * 2)
-        
+        # When a routing filter is active, over-fetch before filtering so matches in the
+        # routed document are not crowded out by higher-scoring chunks from other documents.
+        bm25_fetch = top_k * 2 if not routing_filter else max(top_k * 20, 200)
+        bm25_results = self._bm25_index.search(query, top_k=bm25_fetch)
+
         # Apply routing filter to BM25 if active
         if routing_filter and "source_filename" in routing_filter:
             target = routing_filter["source_filename"]
@@ -746,6 +756,7 @@ class RAGPipeline:
                     (doc_id, score) for doc_id, score in bm25_results
                     if self._indexed_docs_cache.get(doc_id, {}).get("metadata", {}).get("source_filename") in allowed
                 ]
+        bm25_results = bm25_results[:top_k * 2]
 
         # RRF scoring (Constant k = 60)
         rrf_constant = 60

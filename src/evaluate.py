@@ -25,13 +25,17 @@ def judge_answer(
     Evaluates an answer using an LLM-as-a-judge prompt for Groundedness and Relevance.
     """
     if is_trick_question:
-        refused = (
-            "not contain" in answer.lower() or
-            "no mention" in answer.lower() or
-            "sorry" in answer.lower() or
-            "unable to find" in answer.lower() or
-            "does not contain" in answer.lower()
+        lowered = answer.lower()
+        refusal_markers = (
+            "not contain",        # also covers "does not contain" / "do not contain"
+            "no mention",
+            "sorry",
+            "unable to find",
+            "could not find",     # the pipeline's own no-results answer
+            "cannot find",
+            "not covered",
         )
+        refused = any(marker in lowered for marker in refusal_markers)
         return {
             "faithfulness_score": 5 if refused else 1,
             "relevance_score": 5 if refused else 1,
@@ -70,17 +74,18 @@ Output ONLY the JSON object without code fences or extra text.
                 clean_json = clean_json[4:].strip()
         data = json.loads(clean_json)
         return {
-            "faithfulness_score": int(data.get("faithfulness", 4)),
-            "relevance_score": int(data.get("relevance", 4)),
-            "correctly_refused": True,
+            "faithfulness_score": int(data["faithfulness"]),
+            "relevance_score": int(data["relevance"]),
+            "correctly_refused": None,
             "judge_rationale": data.get("rationale", "Automated score evaluated successfully.")
         }
     except Exception as e:
+        # Do NOT invent a passing score on judge failure; it silently inflates averages.
         return {
-            "faithfulness_score": 4,
-            "relevance_score": 4,
-            "correctly_refused": True,
-            "judge_rationale": f"Rule-based fallback due to parsing error: {e}"
+            "faithfulness_score": None,
+            "relevance_score": None,
+            "correctly_refused": None,
+            "judge_rationale": f"Judge unavailable / unparseable output: {e}"
         }
 
 
@@ -120,6 +125,7 @@ def main():
     total_relevance = 0
     trick_count = 0
     refusal_success = 0
+    scored_count = 0
 
     print(f"Executing {len(test_suite)} benchmark test queries...\n")
 
@@ -133,9 +139,13 @@ def main():
             rag_output = pipeline.execute_rag(question=q, corrective=True, routing=True, use_hybrid=True)
             answer = rag_output["answer"]
             sources = rag_output.get("cited_source_labels", [])
+            # The judge needs the actual retrieved chunk text to assess faithfulness,
+            # not just the "file.pdf (Page N)" citation labels.
+            context_text = "\n\n".join(s.get("text", "") for s in rag_output.get("sources", []))
         except Exception as e:
             answer = f"Error during generation: {e}"
             sources = []
+            context_text = ""
 
         elapsed = round(time.time() - start_t, 2)
 
@@ -143,22 +153,26 @@ def main():
         judge_res = judge_answer(
             pipeline=pipeline,
             question=q,
-            context="\n".join(sources),
+            context=context_text,
             answer=answer,
             is_trick_question=is_trick
         )
 
         f_score = judge_res["faithfulness_score"]
         r_score = judge_res["relevance_score"]
-        total_faithfulness += f_score
-        total_relevance += r_score
+        if f_score is not None and r_score is not None:
+            total_faithfulness += f_score
+            total_relevance += r_score
+            scored_count += 1
 
         if is_trick:
             trick_count += 1
             if judge_res["correctly_refused"]:
                 refusal_success += 1
 
-        print(f" -> Done in {elapsed}s | Faithfulness: {f_score}/5 | Relevance: {r_score}/5\n")
+        f_label = f"{f_score}/5" if f_score is not None else "n/a"
+        r_label = f"{r_score}/5" if r_score is not None else "n/a"
+        print(f" -> Done in {elapsed}s | Faithfulness: {f_label} | Relevance: {r_label}\n")
 
         results_list.append({
             "test_id": idx + 1,
@@ -172,13 +186,14 @@ def main():
 
     # Summary statistics
     total_queries = len(test_suite)
-    avg_faithfulness = round(total_faithfulness / total_queries, 2)
-    avg_relevance = round(total_relevance / total_queries, 2)
+    avg_faithfulness = round(total_faithfulness / scored_count, 2) if scored_count else 0.0
+    avg_relevance = round(total_relevance / scored_count, 2) if scored_count else 0.0
     refusal_rate = round((refusal_success / trick_count * 100), 1) if trick_count > 0 else 100.0
 
     summary_report = {
         "benchmark_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "total_queries_tested": total_queries,
+        "queries_scored_by_judge": scored_count,
         "metrics": {
             "average_faithfulness_score": avg_faithfulness,
             "average_relevance_score": avg_relevance,
